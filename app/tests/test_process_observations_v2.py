@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from app.conftest import async_return
+from app.conftest import async_return, route_covering
 from app.services.event_handlers import transform_and_route_observation
 from app.services.process_messages import event_schemas, process_observation_event
 from app.core.utils import get_provider_key
@@ -316,6 +316,11 @@ def _two_destination_setup(
         ),
     }
     mock_gundi_client_v2.get_connection_details.return_value = async_return(connection)
+    mock_gundi_client_v2.get_route_details.return_value = async_return(
+        route_covering(
+            mock_gundi_client_v2.get_route_details.return_value.result(), connection
+        )
+    )
     mock_gundi_client_v2.get_integration_details.side_effect = (
         lambda integration_id: async_return(integrations[str(integration_id)])
     )

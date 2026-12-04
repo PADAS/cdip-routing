@@ -1,0 +1,203 @@
+import uuid
+
+import gundi_core.schemas.v2 as schemas_v2
+import pytest
+
+from app.conftest import async_return
+from app.services.process_messages import process_observation_event
+
+PROVIDER_ID = "ddd0946d-15b0-4308-b93d-e0470b6d33b6"
+
+
+def _pair_route(route_v2, destination, *, mapping_default, route_id=None):
+    """A 1 provider -> 1 destination route with its own configuration."""
+    configuration = route_v2.configuration.copy(
+        deep=True, update={"id": str(uuid.uuid4())}
+    )
+    configuration.data = {"marker": mapping_default}
+    return route_v2.copy(
+        deep=True,
+        update={
+            "id": route_id or str(uuid.uuid4()),
+            "destinations": [destination],
+            "configuration": configuration,
+            "filters": {},
+        },
+    )
+
+
+def _serve(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection,
+    routes,
+    destination_integration_v2,
+):
+    """Portal mock: the connection lists `routes` as its routing rules and each
+    route is served by id."""
+    connection = connection.copy(
+        update={
+            "routing_rules": [
+                schemas_v2.ConnectionRoute(id=r.id, name=r.name) for r in routes
+            ],
+            "default_route": None,
+        }
+    )
+    by_id = {str(r.id): r for r in routes}
+    mock_gundi_client_v2.get_connection_details.return_value = async_return(connection)
+    mock_gundi_client_v2.get_route_details.side_effect = (
+        lambda route_id: async_return(by_id[str(route_id)])
+    )
+    mock_gundi_client_v2.get_integration_details.side_effect = (
+        lambda integration_id: async_return(
+            destination_integration_v2.copy(update={"id": str(integration_id)})
+        )
+    )
+    mocker.patch("app.core.gundi._cache_db", mock_cache)
+    mocker.patch("app.core.gundi.portal_v2", mock_gundi_client_v2)
+    return connection
+
+
+@pytest.fixture
+def delivery_spies(mocker):
+    seen = []
+
+    async def transform(*, observation, destination, provider, route_configuration):
+        seen.append((str(destination.id), route_configuration.data["marker"]))
+        return {"transformed": True}
+
+    mocker.patch(
+        "app.services.event_handlers.transform_observation_v2", side_effect=transform
+    )
+    mocker.patch(
+        "app.services.event_handlers.send_message_to_gcp_pubsub_dispatcher",
+        mocker.AsyncMock(),
+    )
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_each_destination_uses_its_own_route_configuration(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    d1 = route_v2.destinations[0]
+    d2 = d1.copy(update={"id": str(uuid.uuid4()), "name": "Second"})
+    routes = [
+        _pair_route(route_v2, d1, mapping_default="first"),
+        _pair_route(route_v2, d2, mapping_default="second"),
+    ]
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        routes,
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert sorted(delivery_spies) == sorted(
+        [(str(d1.id), "first"), (str(d2.id), "second")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_provider_without_a_default_route_still_delivers_through_its_routes(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    routes = [_pair_route(route_v2, route_v2.destinations[0], mapping_default="only")]
+    connection = _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        routes,
+        destination_integration_v2,
+    )
+    assert connection.default_route is None
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == [(str(route_v2.destinations[0].id), "only")]
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_route_delivers_nothing_and_leaves_the_others_alone(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    d1 = route_v2.destinations[0]
+    d2 = d1.copy(update={"id": str(uuid.uuid4()), "name": "Second"})
+    disabled = _pair_route(route_v2, d2, mapping_default="second").copy(
+        update={"enabled": False}
+    )
+    routes = [_pair_route(route_v2, d1, mapping_default="first"), disabled]
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        routes,
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == [(str(d1.id), "first")]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_with_no_routes_delivers_nothing(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    _serve(
+        mocker, mock_cache, mock_gundi_client_v2, connection_v2, [], destination_integration_v2
+    )
+    mocker.patch(
+        "app.services.activity_logger._cache_db",
+        mocker.MagicMock(set=mocker.MagicMock(return_value=async_return(True))),
+    )
+    mocker.patch(
+        "app.services.activity_logger.send_event_to_integration_events_topic",
+        return_value=async_return(None),
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == []
