@@ -22,6 +22,12 @@ def async_return(result):
     return f
 
 
+def route_covering(route, connection):
+    """`route` listing every destination of `connection`: a route served to a
+    provider that delivers to several destinations through one route."""
+    return route.copy(update={"destinations": connection.destinations})
+
+
 @pytest.fixture(autouse=True)
 def smart_client_pool(mocker):
     # The pool is process-wide; a fresh one per test keeps SMART clients

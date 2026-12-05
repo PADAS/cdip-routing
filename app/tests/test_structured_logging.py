@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from pythonjsonlogger.json import JsonFormatter
 from smartconnect.exceptions import SMARTClientException
 
-from app.conftest import async_return
+from app.conftest import async_return, route_covering
 from app.core.local_logging import ExtraKeys
 from app.main import app
 
@@ -83,6 +83,12 @@ async def test_failed_observation_logs_one_error_entry(
     message is nacked with a 500 instead of an exception uvicorn logs again."""
     mock_gundi_client_v2.get_connection_details.return_value = async_return(
         connection_v2_traptagger_to_smart
+    )
+    mock_gundi_client_v2.get_route_details.return_value = async_return(
+        route_covering(
+            mock_gundi_client_v2.get_route_details.return_value.result(),
+            connection_v2_traptagger_to_smart,
+        )
     )
     mock_gundi_client_v2.get_integration_details.return_value = async_return(
         destination_integration_v2_smart
@@ -169,6 +175,12 @@ async def test_missing_category_logs_one_error_entry(
     payload = request.getfixturevalue(payload_fixture)
     mock_gundi_client_v2.get_connection_details.return_value = async_return(
         connection_v2_traptagger_to_smart
+    )
+    mock_gundi_client_v2.get_route_details.return_value = async_return(
+        route_covering(
+            mock_gundi_client_v2.get_route_details.return_value.result(),
+            connection_v2_traptagger_to_smart,
+        )
     )
     mock_gundi_client_v2.get_integration_details.return_value = async_return(
         destination_integration_v2_smart

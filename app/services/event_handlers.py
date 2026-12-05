@@ -197,19 +197,75 @@ async def _publish_gundi_delivery(
     )
 
 
+async def _resolve_deliveries(*, connection, data_provider_id, current_span):
+    """The (route, destination) pairs a provider delivers to: every route in the
+    provider's routing rules, each with its own configuration and filters. The route,
+    not the provider's default route, owns the delivery, so a pair is never configured
+    through another route. The portal leaves disabled routes out of the routing rules.
+
+    A destination reached by two routes is delivered once. The default route is tried
+    first and the rest follow in id order, so the same route wins on every message.
+    """
+    default_id = str(connection.default_route.id) if connection.default_route else None
+    rules = sorted(
+        connection.routing_rules or [],
+        key=lambda rule: (str(rule.id) != default_id, str(rule.id)),
+    )
+    deliveries = []
+    delivered_by = {}
+    for rule in rules:
+        route = await get_route(route_id=rule.id, data_provider_id=data_provider_id)
+        if not route:
+            error = f"Route '{rule.id}', for provider '{data_provider_id}' not found."
+            current_span.set_attribute("error", error)
+            raise ReferenceDataError(error)
+        for destination in route.destinations or []:
+            destination_id = str(destination.id)
+            if destination_id in delivered_by:
+                logger.warning(
+                    f"Provider '{data_provider_id}': route '{route.id}' also reaches destination "
+                    f"'{destination_id}', delivered through route '{delivered_by[destination_id]}'. "
+                    f"Route '{route.id}' is skipped for it.",
+                    extra={ExtraKeys.InboundIntId: str(data_provider_id)},
+                )
+                continue
+            delivered_by[destination_id] = str(route.id)
+            deliveries.append((route, destination))
+    return deliveries
+
+
 async def _discard_on_missing_default_route(
     *, connection, observations, observation_type, current_span
 ):
-    """Log, trace and emit an activity log for a connection with no default route.
+    """Log, trace and emit an activity log for a connection with no routing rules.
 
-    This is a portal configuration error (the provider has no routing rule), so
-    the observations cannot be routed. Callers discard them instead of raising,
+    With no default route either, this is a portal configuration error, so
+    the observations cannot be routed. If the provider still has a default route, its
+    routes are switched off: the observations are discarded without an error. Callers discard them instead of raising,
     because raising makes PubSub retry a message that can never succeed.
     """
     provider = connection.provider
     provider_id = str(provider.id)
     owner_name = provider.owner.name if provider.owner else None
     gundi_ids = [str(o.gundi_id) for o in observations]
+    if connection.default_route:
+        # The provider has routes and the portal reports none enabled: someone switched
+        # its routes off. That is a choice, not a configuration error.
+        logger.info(
+            f"Connection '{owner_name} - {provider.name}'({provider_id}) has no enabled routes. "
+            f"{len(gundi_ids)} {observation_type} observation(s) discarded: {gundi_ids}.",
+            extra={
+                ExtraKeys.InboundIntId: provider_id,
+                ExtraKeys.Provider: provider.name,
+                ExtraKeys.StreamType: observation_type,
+                ExtraKeys.GundiVersion: "v2",
+            },
+        )
+        current_span.set_attribute("is_discarded", True)
+        current_span.add_event(
+            name="routing_service.observation_discarded_no_enabled_routes"
+        )
+        return
     destinations = [str(d.id) for d in (connection.destinations or [])]
     routing_rules = [str(r.id) for r in (connection.routing_rules or [])]
     error_msg = (
@@ -455,7 +511,7 @@ async def transform_and_route_observation(observation, *, event_id=None):
                 error = f"Connection '{observation.data_provider_id}' not found."
                 current_span.set_attribute("error", error)
                 raise ReferenceDataError(error)
-            if not connection.default_route:
+            if not connection.routing_rules:
                 await _discard_on_missing_default_route(
                     connection=connection,
                     observations=[observation],
@@ -464,16 +520,12 @@ async def transform_and_route_observation(observation, *, event_id=None):
                 )
                 return
             provider = connection.provider
-            destinations = connection.destinations
-            default_route = await get_route(
-                route_id=connection.default_route.id,
+            deliveries = await _resolve_deliveries(
+                connection=connection,
                 data_provider_id=observation.data_provider_id,
+                current_span=current_span,
             )
-            if not default_route:
-                error = f"Default route '{connection.default_route.id}', for provider '{observation.data_provider_id}' not found."
-                current_span.set_attribute("error", error)
-                raise ReferenceDataError(error)
-            route_configuration = default_route.configuration
+            destinations = [d for _, d in deliveries]
             provider_key = get_provider_key(provider)  # i.e. gundi_cellstop_abc1234..
             current_span.set_attribute("destinations_qty", len(destinations))
             current_span.set_attribute(
@@ -496,7 +548,15 @@ async def transform_and_route_observation(observation, *, event_id=None):
                 )
 
             provider_str = f"'{connection.provider.owner.name} - {connection.provider.name}'({connection.provider.id})"
-            for destination in destinations:
+            for route, destination in deliveries:
+                route_configuration = route.configuration
+                current_span.add_event(
+                    name="routing_service.delivery_route",
+                    attributes={
+                        "route_id": str(route.id),
+                        "destination_id": str(destination.id),
+                    },
+                )
                 if await _is_destination_complete(
                     event_id=event_id,
                     destination=destination,
@@ -506,7 +566,7 @@ async def transform_and_route_observation(observation, *, event_id=None):
                 ):
                     continue
                 allowed = await _partition_by_source_filter(
-                    route=default_route,
+                    route=route,
                     destination=destination,
                     observations=[observation],
                     current_span=current_span,
@@ -951,7 +1011,7 @@ async def transform_and_route_observations_batch(batch, *, event_id=None):
                 error = f"Connection '{data_provider_id}' not found."
                 current_span.set_attribute("error", error)
                 raise ReferenceDataError(error)
-            if not connection.default_route:
+            if not connection.routing_rules:
                 await _discard_on_missing_default_route(
                     connection=connection,
                     observations=batch.observations,
@@ -960,20 +1020,23 @@ async def transform_and_route_observations_batch(batch, *, event_id=None):
                 )
                 return
             provider = connection.provider
-            default_route = await get_route(
-                route_id=connection.default_route.id,
-                data_provider_id=data_provider_id,
-            )
-            if not default_route:
-                error = f"Default route '{connection.default_route.id}', for provider '{data_provider_id}' not found."
-                current_span.set_attribute("error", error)
-                raise ReferenceDataError(error)
-            route_configuration = default_route.configuration
             provider_key = get_provider_key(provider)
-            destinations = connection.destinations
-            current_span.set_attribute("destinations_qty", len(destinations))
+            deliveries = await _resolve_deliveries(
+                connection=connection,
+                data_provider_id=data_provider_id,
+                current_span=current_span,
+            )
+            current_span.set_attribute("destinations_qty", len(deliveries))
 
-            for destination in destinations:
+            for route, destination in deliveries:
+                route_configuration = route.configuration
+                current_span.add_event(
+                    name="routing_service.delivery_route",
+                    attributes={
+                        "route_id": str(route.id),
+                        "destination_id": str(destination.id),
+                    },
+                )
                 if await _is_destination_complete(
                     event_id=event_id,
                     destination=destination,
@@ -984,7 +1047,7 @@ async def transform_and_route_observations_batch(batch, *, event_id=None):
                     continue
                 filtered_events = []
                 allowed = await _partition_by_source_filter(
-                    route=default_route,
+                    route=route,
                     destination=destination,
                     observations=batch.observations,
                     current_span=current_span,

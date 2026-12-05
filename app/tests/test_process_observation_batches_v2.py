@@ -12,7 +12,7 @@ import uuid
 import httpx
 import pytest
 
-from app.conftest import async_return
+from app.conftest import async_return, route_covering
 from app.core.errors import ReferenceDataError
 from app.services.process_messages import process_observation_event
 
@@ -354,6 +354,11 @@ async def test_batch_is_retried_when_transformer_raises_reference_data_error(
         broken_id: destination_integration_v2.copy(update={"id": broken_id}),
     }
     mock_gundi_client_v2.get_connection_details.return_value = async_return(connection)
+    mock_gundi_client_v2.get_route_details.return_value = async_return(
+        route_covering(
+            mock_gundi_client_v2.get_route_details.return_value.result(), connection
+        )
+    )
     mock_gundi_client_v2.get_integration_details.side_effect = (
         lambda integration_id: async_return(integrations[str(integration_id)])
     )
@@ -479,6 +484,11 @@ async def test_batch_retry_does_not_republish_to_completed_destinations(
         broken_id: destination_integration_v2.copy(update={"id": broken_id}),
     }
     mock_gundi_client_v2.get_connection_details.return_value = async_return(connection)
+    mock_gundi_client_v2.get_route_details.return_value = async_return(
+        route_covering(
+            mock_gundi_client_v2.get_route_details.return_value.result(), connection
+        )
+    )
     mock_gundi_client_v2.get_integration_details.side_effect = (
         lambda integration_id: async_return(integrations[str(integration_id)])
     )
