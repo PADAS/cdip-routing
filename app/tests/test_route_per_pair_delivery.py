@@ -33,6 +33,7 @@ def _serve(
     connection,
     routes,
     destination_integration_v2,
+    default_route=None,
 ):
     """Portal mock: the connection lists `routes` as its routing rules and each
     route is served by id."""
@@ -41,7 +42,11 @@ def _serve(
             "routing_rules": [
                 schemas_v2.ConnectionRoute(id=r.id, name=r.name) for r in routes
             ],
-            "default_route": None,
+            "default_route": (
+                schemas_v2.ConnectionRoute(id=default_route.id, name=default_route.name)
+                if default_route
+                else None
+            ),
         }
     )
     by_id = {str(r.id): r for r in routes}
@@ -142,7 +147,7 @@ async def test_a_provider_without_a_default_route_still_delivers_through_its_rou
 
 
 @pytest.mark.asyncio
-async def test_a_disabled_route_delivers_nothing_and_leaves_the_others_alone(
+async def test_the_default_route_wins_a_destination_two_routes_reach(
     mocker,
     mock_cache,
     mock_gundi_client_v2,
@@ -154,24 +159,58 @@ async def test_a_disabled_route_delivers_nothing_and_leaves_the_others_alone(
     raw_observation_v2_attributes,
 ):
     d1 = route_v2.destinations[0]
-    d2 = d1.copy(update={"id": str(uuid.uuid4()), "name": "Second"})
-    disabled = _pair_route(route_v2, d2, mapping_default="second").copy(
-        update={"enabled": False}
-    )
-    routes = [_pair_route(route_v2, d1, mapping_default="first"), disabled]
+    default = _pair_route(route_v2, d1, mapping_default="default", route_id="f" * 8 + "-0000-4000-8000-000000000000")
+    other = _pair_route(route_v2, d1, mapping_default="other", route_id="0" * 8 + "-0000-4000-8000-000000000000")
+    # the other route is listed first and sorts first by id: the default route still wins
     _serve(
         mocker,
         mock_cache,
         mock_gundi_client_v2,
         connection_v2,
-        routes,
+        [other, default],
         destination_integration_v2,
+        default_route=default,
     )
     raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
 
     await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
 
-    assert delivery_spies == [(str(d1.id), "first")]
+    assert delivery_spies == [(str(d1.id), "default")]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_whose_routes_are_all_off_discards_without_an_error_log(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    """The portal leaves disabled routes out of routing_rules but keeps the default route."""
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [],
+        destination_integration_v2,
+        default_route=route_v2,
+    )
+    activity_publish = mocker.patch(
+        "app.services.activity_logger.send_event_to_integration_events_topic",
+        return_value=async_return(None),
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == []
+    mock_gundi_client_v2.get_route_details.assert_not_called()
+    activity_publish.assert_not_called()
 
 
 @pytest.mark.asyncio
