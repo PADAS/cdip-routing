@@ -64,6 +64,19 @@ def _serve(
     return connection
 
 
+@pytest.fixture(autouse=True)
+def no_delivery_marks(mocker):
+    """Delivery marks live in Redis for an hour and the fixtures reuse one event and one
+    destination id, so a mark left by an earlier run would skip the delivery under test."""
+    mocker.patch(
+        "app.services.event_handlers.is_destination_complete",
+        mocker.AsyncMock(return_value=False),
+    )
+    mocker.patch(
+        "app.services.event_handlers.set_destination_complete", mocker.AsyncMock()
+    )
+
+
 @pytest.fixture
 def delivery_spies(mocker):
     seen = []
