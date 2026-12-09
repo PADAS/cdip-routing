@@ -206,10 +206,10 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
     A destination reached by two routes is delivered once. The default route is tried
     first and the rest follow in id order, so the same route wins on every message.
     """
-    default_id = str(connection.default_route.id) if connection.default_route else None
+    default_id = str(connection.default_route.id).lower() if connection.default_route else None
     rules = sorted(
         connection.routing_rules or [],
-        key=lambda rule: (str(rule.id) != default_id, str(rule.id)),
+        key=lambda rule: (str(rule.id).lower() != default_id, str(rule.id).lower()),
     )
     deliveries = []
     delivered_by = {}
@@ -222,27 +222,28 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
         for destination in route.destinations or []:
             destination_id = str(destination.id)
             if destination_id in delivered_by:
-                logger.warning(
-                    f"Provider '{data_provider_id}': route '{route.id}' also reaches destination "
-                    f"'{destination_id}', delivered through route '{delivered_by[destination_id]}'. "
-                    f"Route '{route.id}' is skipped for it.",
-                    extra={ExtraKeys.InboundIntId: str(data_provider_id)},
-                )
+                if delivered_by[destination_id] != str(route.id):
+                    logger.debug(
+                        f"Provider '{data_provider_id}': route '{route.id}' also reaches destination "
+                        f"'{destination_id}', delivered through route '{delivered_by[destination_id]}'. "
+                        f"Route '{route.id}' is skipped for it.",
+                        extra={ExtraKeys.InboundIntId: str(data_provider_id)},
+                    )
                 continue
             delivered_by[destination_id] = str(route.id)
             deliveries.append((route, destination))
     return deliveries
 
 
-async def _discard_on_missing_default_route(
+async def _discard_unroutable(
     *, connection, observations, observation_type, current_span
 ):
-    """Log, trace and emit an activity log for a connection with no routing rules.
+    """Discard observations of a connection that has no routing rules.
 
-    With no default route either, this is a portal configuration error, so
-    the observations cannot be routed. If the provider still has a default route, its
-    routes are switched off: the observations are discarded without an error. Callers discard them instead of raising,
-    because raising makes PubSub retry a message that can never succeed.
+    With a default route the provider's routes are all switched off: a choice, so only an
+    info log. Without one it is a portal configuration error, logged with an activity log.
+    Callers discard instead of raising, because a retry of a message that can never succeed
+    would loop.
     """
     provider = connection.provider
     provider_id = str(provider.id)
@@ -512,7 +513,7 @@ async def transform_and_route_observation(observation, *, event_id=None):
                 current_span.set_attribute("error", error)
                 raise ReferenceDataError(error)
             if not connection.routing_rules:
-                await _discard_on_missing_default_route(
+                await _discard_unroutable(
                     connection=connection,
                     observations=[observation],
                     observation_type=observation.observation_type,
@@ -1012,7 +1013,7 @@ async def transform_and_route_observations_batch(batch, *, event_id=None):
                 current_span.set_attribute("error", error)
                 raise ReferenceDataError(error)
             if not connection.routing_rules:
-                await _discard_on_missing_default_route(
+                await _discard_unroutable(
                     connection=connection,
                     observations=batch.observations,
                     observation_type=batch.observation_type,

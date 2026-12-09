@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 import gundi_core.schemas.v2 as schemas_v2
@@ -193,6 +194,7 @@ async def test_the_default_route_wins_a_destination_two_routes_reach(
 
 @pytest.mark.asyncio
 async def test_a_provider_whose_routes_are_all_off_discards_without_an_error_log(
+    caplog,
     mocker,
     mock_cache,
     mock_gundi_client_v2,
@@ -219,11 +221,15 @@ async def test_a_provider_whose_routes_are_all_off_discards_without_an_error_log
     )
     raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
 
-    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+    with caplog.at_level(logging.INFO):
+        await process_observation_event(
+            raw_observation_v2, raw_observation_v2_attributes
+        )
 
     assert delivery_spies == []
     mock_gundi_client_v2.get_route_details.assert_not_called()
     activity_publish.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.asyncio
@@ -253,3 +259,58 @@ async def test_a_provider_with_no_routes_delivers_nothing(
     await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
 
     assert delivery_spies == []
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_failed_route_delivers_only_the_one_that_failed(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    """Each route's destination is marked when its delivery is done, so the redelivered
+    message skips the one that succeeded."""
+    marks = set()
+
+    async def is_complete(event_id, destination_id):
+        return (event_id, destination_id) in marks
+
+    async def set_complete(event_id, destination_id):
+        marks.add((event_id, destination_id))
+
+    mocker.patch("app.services.event_handlers.is_destination_complete", is_complete)
+    mocker.patch("app.services.event_handlers.set_destination_complete", set_complete)
+    d1 = route_v2.destinations[0]
+    d2 = d1.copy(update={"id": str(uuid.uuid4()), "name": "Second"})
+    routes = [
+        _pair_route(route_v2, d1, mapping_default="first", route_id="0" * 8 + "-0000-4000-8000-000000000000"),
+        _pair_route(route_v2, d2, mapping_default="second", route_id="f" * 8 + "-0000-4000-8000-000000000000"),
+    ]
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        routes,
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+    publish = mocker.patch(
+        "app.services.event_handlers.send_message_to_gcp_pubsub_dispatcher",
+        mocker.AsyncMock(side_effect=[None, RuntimeError("topic unavailable"), None]),
+    )
+
+    with pytest.raises(RuntimeError):
+        await process_observation_event(
+            raw_observation_v2, raw_observation_v2_attributes
+        )
+    delivery_spies.clear()
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == [(str(d2.id), "second")]
+    assert publish.await_count == 3
