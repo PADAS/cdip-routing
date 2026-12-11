@@ -91,7 +91,7 @@ means adding to *both* dicts.
 
 1. `get_connection(data_provider_id)` → provider + routing rules; `get_route(rule.id)` for each rule → that
    route's destinations, configuration (field mappings) and filters. A destination reached by two routes is
-   delivered once, through the default route if it is one of them, otherwise the lowest route id. A provider
+   delivered once, through the default route if it is one of them, otherwise the oldest route (the portal lists a connection's routing rules by creation date, and the order is kept). A provider
    with a default route and no routing rules has all its routes switched off: its observations are discarded
    with an info log.
 2. `provider_key = get_provider_key(provider)` → `gundi_<type>_<provider_id>`.

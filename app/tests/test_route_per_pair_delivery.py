@@ -175,7 +175,7 @@ async def test_the_default_route_wins_a_destination_two_routes_reach(
     d1 = route_v2.destinations[0]
     default = _pair_route(route_v2, d1, mapping_default="default", route_id="f" * 8 + "-0000-4000-8000-000000000000")
     other = _pair_route(route_v2, d1, mapping_default="other", route_id="0" * 8 + "-0000-4000-8000-000000000000")
-    # the other route is listed first and sorts first by id: the default route still wins
+    # the other route is listed first: the default route still wins
     _serve(
         mocker,
         mock_cache,
@@ -190,6 +190,37 @@ async def test_the_default_route_wins_a_destination_two_routes_reach(
     await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
 
     assert delivery_spies == [(str(d1.id), "default")]
+
+
+@pytest.mark.asyncio
+async def test_without_a_default_route_the_oldest_route_wins_a_destination_two_routes_reach(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    d1 = route_v2.destinations[0]
+    # the portal lists routing rules oldest first; the oldest has the highest id on purpose
+    oldest = _pair_route(route_v2, d1, mapping_default="oldest", route_id="f" * 8 + "-0000-4000-8000-000000000000")
+    newer = _pair_route(route_v2, d1, mapping_default="newer", route_id="0" * 8 + "-0000-4000-8000-000000000000")
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [oldest, newer],
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == [(str(d1.id), "oldest")]
 
 
 @pytest.mark.asyncio

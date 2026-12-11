@@ -204,12 +204,14 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
     through another route. The portal leaves disabled routes out of the routing rules.
 
     A destination reached by two routes is delivered once. The default route is tried
-    first and the rest follow in id order, so the same route wins on every message.
+    first and the rest follow in the order the portal lists them, oldest route first, so the
+    same route wins on every message. The sort is stable and the connection schema carries no
+    creation date: the portal's order is the contract.
     """
     default_id = str(connection.default_route.id).lower() if connection.default_route else None
     rules = sorted(
         connection.routing_rules or [],
-        key=lambda rule: (str(rule.id).lower() != default_id, str(rule.id).lower()),
+        key=lambda rule: str(rule.id).lower() != default_id,
     )
     deliveries = []
     delivered_by = {}
