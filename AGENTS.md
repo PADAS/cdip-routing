@@ -89,11 +89,23 @@ means adding to *both* dicts.
 
 `transform_and_route_observation` is the single-item path:
 
-1. `get_connection(data_provider_id)` → provider + routing rules; `get_route(rule.id)` for each rule → that
-   route's destinations, configuration (field mappings) and filters. A destination reached by two routes is
-   delivered once, through the default route if it is one of them, otherwise the oldest route (the portal lists a connection's routing rules by creation date, and the order is kept). A provider
-   with a default route and no routing rules has all its routes switched off: its observations are discarded
-   with an info log.
+1. `get_connection(data_provider_id)` → provider + routing rules. `_resolve_deliveries` turns it into
+   `(route, destination)` pairs, shared by the single and batch paths, and depends on
+   `ROUTING_PER_ROUTE_DELIVERY`:
+   - **Off (default)**: as before the route graph. The connection's destinations, each with the default
+     route's configuration (field mappings) and filters; a connection with no default route is discarded with
+     an error log and an activity log.
+   - **On**: `get_route(rule.id)` for every routing rule, fetched concurrently, and each route's own
+     destinations, configuration and filters. A destination reached by two routes is delivered once, through
+     the default route if it is one of them, otherwise the oldest route. The portal lists a connection's
+     routing rules by creation date (cdip#504) and routing keeps that order; before that change it lists them
+     by owner and name, so the portal must be deployed first. A route that fails to load does not block the
+     others: the rest are delivered and the message is retried (the delivery marks skip what already went
+     out). A route that loads with no destinations is logged with its id and skipped. A provider with a
+     default route and no routing rules has all its routes off (switched off, or left disabled by the
+     migration): its observations are discarded with a warning log and a deduplicated warning activity log,
+     because the portal sends no explicit state yet. The proper fix is `has_routes` on the connection
+     (GUNDI-6068), which also removes the last read of `default_route` besides the tie-break.
 2. `provider_key = get_provider_key(provider)` → `gundi_<type>_<provider_id>`.
 3. For each destination: `get_integration(destination.id)` → `additional` is the **broker config**
    (`broker`, `topic`, legacy `generic_model` flag).
@@ -117,7 +129,8 @@ means adding to *both* dicts.
 `transform_and_route_observations_batch` is the batch path for `ObservationsBatchReceived`. Its invariants,
 which are easy to break:
 
-- **One** connection/route lookup for the whole batch — every item shares the provider by envelope invariant.
+- **One** connection lookup and one route resolution for the whole batch — every item shares the provider by
+  envelope invariant.
 - Broker validation is hoisted **before** any transform/publish work per destination, so a batch cannot
   slip an unsupported broker through. The single-item path is **not** equivalent: it checks *after*
   `transform_observation_v2` and after attribute building, and its `broker_config.get("broker", …).strip()`
@@ -209,6 +222,25 @@ which are easy to break:
   SMART, WPS Watch, TrapTagger, Movebank, InReach). v1 uses the `if/elif` chain in `transform_observation`;
   v2 uses the `transformers_map` dict at the bottom of the file. SMART transformers are the most involved
   (conservation-area resolution, timezone guessing, data-model lookups).
+
+## Route delivery rollout
+
+`ROUTING_PER_ROUTE_DELIVERY` is the rollback switch of the route migration (GUNDI-5993). Deploy order: the portal
+(cdip#504) on every pod → this routing with the flag **off** → run the migration → validate → turn the flag
+**on**. To undo, turn the flag off first, then roll the migration back (`--rollback`), and only then roll code
+back: old routing fetches `connection.default_route`, which the migration supersedes.
+
+Known limits of per-route delivery:
+
+- An update or attachment follows the route state at its own arrival. A route enabled after an event was sent
+  delivers the later update to a destination that never got the event; one disabled in between leaves the
+  destination's record stale.
+- Delivery marks expire after `EVENT_PROCESSING_STATUS_TTL` (one hour), shorter than the retry window: a
+  destination that keeps failing for longer gets the others' data published again.
+- Nothing identifies data Gundi itself delivered, so two routes A→B and B→A can loop. The loop guard is
+  GUNDI-6006.
+- When a source filter drops an observation, the route whose rule did it appears in the log line only: the
+  `ObservationFiltered` schema in gundi-core has no route field.
 
 ## Tests
 
