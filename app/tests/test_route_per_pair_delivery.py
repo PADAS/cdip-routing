@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 
@@ -6,6 +7,10 @@ import pytest
 
 from app.conftest import async_return
 from app.services.process_messages import process_observation_event
+from app.tests.test_process_observation_batches_v2 import (
+    _batch_attributes,
+    _make_batch_event_dict,
+)
 
 PROVIDER_ID = "ddd0946d-15b0-4308-b93d-e0470b6d33b6"
 
@@ -345,3 +350,80 @@ async def test_a_retry_after_a_failed_route_delivers_only_the_one_that_failed(
 
     assert delivery_spies == [(str(d2.id), "second")]
     assert publish.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_batch_applies_each_routes_own_configuration_and_source_filter(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+):
+    mocker.patch("app.core.settings.ROUTING_FILTERS_ENABLED", True)
+    d1 = route_v2.destinations[0]
+    d2 = d1.copy(update={"id": str(uuid.uuid4()), "name": "Second"})
+    first = _pair_route(route_v2, d1, mapping_default="first")
+    second = _pair_route(route_v2, d2, mapping_default="second")
+    routes = []
+    for route, destination, allowed in (
+        (first, d1, ["device-0", "device-1"]),
+        (second, d2, ["device-2"]),
+    ):
+        rule = {
+            "type": "list",
+            "mode": "whitelist",
+            "enabled": True,
+            "by_provider": {PROVIDER_ID: allowed},
+        }
+        routes.append(
+            schemas_v2.Route.parse_obj(
+                {**json.loads(route.json()), "filters": {str(destination.id): rule}}
+            )
+        )
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        routes,
+        destination_integration_v2,
+    )
+
+    async def transform(*, observation, destination, provider, route_configuration):
+        return {
+            "marker": route_configuration.data["marker"],
+            "device": observation.external_source_id,
+        }
+
+    mocker.patch(
+        "app.services.event_handlers.transform_observation_v2", side_effect=transform
+    )
+    send_mock = mocker.AsyncMock()
+    mocker.patch(
+        "app.services.event_handlers.send_message_to_gcp_pubsub_dispatcher", send_mock
+    )
+    mocker.patch(
+        "app.services.event_handlers.send_events_to_routing_events_topic",
+        mocker.AsyncMock(),
+    )
+
+    await process_observation_event(
+        _make_batch_event_dict(observations_count=3, data_provider_id=PROVIDER_ID),
+        _batch_attributes(3),
+    )
+
+    published = {}
+    for call in send_mock.call_args_list:
+        published.setdefault(str(call.kwargs["destination"].id), []).append(
+            json.loads(call.kwargs["message"].decode("utf-8"))
+        )
+    flat = {
+        destination_id: sorted((p["marker"], p["device"]) for p in payloads)
+        for destination_id, payloads in published.items()
+    }
+    assert flat == {
+        str(d1.id): [("first", "device-0"), ("first", "device-1")],
+        str(d2.id): [("second", "device-2")],
+    }
