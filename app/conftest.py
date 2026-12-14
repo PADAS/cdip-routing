@@ -29,6 +29,12 @@ def route_covering(route, connection):
 
 
 @pytest.fixture(autouse=True)
+def per_route_delivery(mocker):
+    """Most tests describe one delivery per route; the flag-off tests turn it back off."""
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", True)
+
+
+@pytest.fixture(autouse=True)
 def smart_client_pool(mocker):
     # The pool is process-wide; a fresh one per test keeps SMART clients
     # (often mocks patched in by a single test) from leaking across tests.

@@ -6,6 +6,7 @@ from gundi_core.events.integrations import LogLevel
 from app.services import activity_logger
 from app.services.activity_logger import (
     _dedup_key,
+    log_all_routes_off,
     log_missing_default_route,
     log_portal_lookup_error,
     log_transform_error,
@@ -251,3 +252,44 @@ async def test_transform_error_publish_failure_is_swallowed(
         exception=ValueError("boom"),
         will_retry=False,
     )
+
+
+@pytest.mark.asyncio
+async def test_all_routes_off_publishes_a_warning_log_once_per_provider(
+    mocker, mock_dedup_cache, connection_v2
+):
+    mocker.patch.object(activity_logger, "_cache_db", mock_dedup_cache)
+    mock_publish = mocker.patch.object(
+        activity_logger,
+        "send_event_to_integration_events_topic",
+        return_value=async_return(None),
+    )
+
+    await log_all_routes_off(
+        connection=connection_v2, observation_type="obv", gundi_ids=["a", "b"]
+    )
+
+    mock_publish.assert_called_once()
+    payload = mock_publish.call_args.args[0].payload
+    assert payload.level == LogLevel.WARNING
+    assert payload.data["reason"] == "all_routes_off"
+    assert payload.data["discarded_count"] == 2
+    assert str(connection_v2.provider.id) in mock_dedup_cache.set.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_all_routes_off_is_deduped_per_provider(
+    mocker, mock_dedup_cache_already_seen, connection_v2
+):
+    mocker.patch.object(activity_logger, "_cache_db", mock_dedup_cache_already_seen)
+    mock_publish = mocker.patch.object(
+        activity_logger,
+        "send_event_to_integration_events_topic",
+        return_value=async_return(None),
+    )
+
+    await log_all_routes_off(
+        connection=connection_v2, observation_type="obv", gundi_ids=["a"]
+    )
+
+    mock_publish.assert_not_called()
