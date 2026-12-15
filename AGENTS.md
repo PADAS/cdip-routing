@@ -230,6 +230,9 @@ which are easy to break:
 **on**. To undo, turn the flag off first, then roll the migration back (`--rollback`), and only then roll code
 back: old routing fetches `connection.default_route`, which the migration supersedes.
 
+The flag is the `routing_per_route_delivery` terragrunt input (`terraform/modules`), false by default and left unset
+in `dev`, `stage` and `prod`; each environment sets it to `true` in its own `terragrunt.hcl` as the last rollout step.
+
 Known limits of per-route delivery:
 
 - An update or attachment follows the route state at its own arrival. A route enabled after an event was sent
