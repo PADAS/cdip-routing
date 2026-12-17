@@ -75,6 +75,11 @@ def _serve(
 
 
 @pytest.fixture(autouse=True)
+def per_route_delivery_on(per_route_on):
+    """This file describes one delivery per route; the flag-off tests turn it back off."""
+
+
+@pytest.fixture(autouse=True)
 def no_delivery_marks(mocker):
     """Delivery marks live in Redis for an hour and the fixtures reuse one event and one
     destination id, so a mark left by an earlier run would skip the delivery under test."""
@@ -598,6 +603,52 @@ async def test_a_batch_route_that_fails_to_load_does_not_block_the_others_and_th
 
 
 @pytest.mark.asyncio
+async def test_a_route_that_fails_to_load_holds_back_destinations_it_may_own(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    activity_log_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    """The default route A fails and B reaches the same destination with another
+    configuration: B must not deliver (and mark) it, or the retry would skip A's."""
+    d1, _, a, b = _two_routes(route_v2)
+    b = b.copy(update={"destinations": [d1]})
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [a, b],
+        destination_integration_v2,
+        default_route=a,
+    )
+    served = mock_gundi_client_v2.get_route_details.side_effect
+    failing = {"on": True}
+
+    def route_details(route_id):
+        if failing["on"] and str(route_id) == str(a.id):
+            raise RuntimeError("portal timeout")
+        return served(route_id)
+
+    mock_gundi_client_v2.get_route_details.side_effect = route_details
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    with pytest.raises(ReferenceDataError):
+        await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+    assert delivery_spies == []
+
+    failing["on"] = False
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+    assert delivery_spies == [(str(d1.id), "default")]
+
+
+@pytest.mark.asyncio
 async def test_a_route_that_loads_with_no_destinations_is_reported_and_skipped(
     caplog,
     mocker,
@@ -818,3 +869,70 @@ async def test_a_filtered_drop_names_the_route_whose_rule_dropped_it(
 
     assert delivery_spies == []
     assert any(f"route {route.id}" in r.getMessage() for r in caplog.records)
+
+
+def _serve_default_route(mocker, mock_cache, mock_gundi_client_v2, connection_v2, route_v2, destination_integration_v2):
+    d1, d2, default, _ = _two_routes(route_v2)
+    connection = _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [default],
+        destination_integration_v2,
+        default_route=default,
+        destinations=[d1, d2],
+    )
+    return connection, default
+
+
+@pytest.mark.asyncio
+async def test_with_per_route_delivery_off_a_default_route_that_is_not_found_is_retried(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", False)
+    _, default = _serve_default_route(
+        mocker, mock_cache, mock_gundi_client_v2, connection_v2, route_v2, destination_integration_v2
+    )
+    mock_gundi_client_v2.get_route_details.side_effect = RuntimeError("portal timeout")
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    with pytest.raises(ReferenceDataError) as excinfo:
+        await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert f"Default route '{default.id}'" in str(excinfo.value)
+    assert delivery_spies == []
+
+
+@pytest.mark.asyncio
+async def test_with_per_route_delivery_off_a_connection_without_destinations_delivers_nothing(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", False)
+    connection, _ = _serve_default_route(
+        mocker, mock_cache, mock_gundi_client_v2, connection_v2, route_v2, destination_integration_v2
+    )
+    mock_gundi_client_v2.get_connection_details.return_value = async_return(
+        connection.copy(update={"destinations": []})
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == []

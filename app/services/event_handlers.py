@@ -225,9 +225,12 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
     cdip#504; before it the portal orders by owner and name). The sort is stable and the
     connection schema carries no creation date, so the portal's order is the contract.
 
-    A route that fails to load does not block the others: the caller delivers the pairs
-    returned and raises the error afterwards, so the message is retried and the delivery
-    marks skip what already went out.
+    A route that fails to load does not block the routes ahead of it: the caller delivers
+    the pairs returned and raises the error afterwards, so the message is retried and the
+    delivery marks skip what already went out. Its destinations are unknown, and a
+    destination goes to the first route that reaches it, so the routes after it deliver
+    nothing on this attempt; otherwise a later route could take (and mark) a destination
+    the failed one owns, and the retry would skip it.
     """
     if not settings.ROUTING_PER_ROUTE_DELIVERY:
         default_route = await get_route(
@@ -262,6 +265,8 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
                 },
             )
             load_error = load_error or mark_logged(ReferenceDataError(error))
+            continue
+        if load_error:
             continue
         if not route.destinations:
             logger.warning(

@@ -30,7 +30,13 @@ def route_covering(route, connection):
 
 @pytest.fixture(autouse=True)
 def per_route_delivery(mocker):
-    """Most tests describe one delivery per route; the flag-off tests turn it back off."""
+    """Tests run with the production default (off); per-route tests opt in with this
+    fixture's `True` via `mocker.patch` or the `per_route_on` fixture."""
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", False)
+
+
+@pytest.fixture
+def per_route_on(mocker):
     mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", True)
 
 
