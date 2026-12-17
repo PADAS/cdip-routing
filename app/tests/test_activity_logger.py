@@ -278,6 +278,28 @@ async def test_all_routes_off_publishes_a_warning_log_once_per_provider(
 
 
 @pytest.mark.asyncio
+async def test_all_routes_off_caps_the_gundi_ids_but_counts_them_all(
+    mocker, mock_dedup_cache, connection_v2
+):
+    mocker.patch.object(activity_logger, "_cache_db", mock_dedup_cache)
+    mock_publish = mocker.patch.object(
+        activity_logger,
+        "send_event_to_integration_events_topic",
+        return_value=async_return(None),
+    )
+
+    await log_all_routes_off(
+        connection=connection_v2,
+        observation_type="obv",
+        gundi_ids=[str(i) for i in range(500)],
+    )
+
+    data = mock_publish.call_args.args[0].payload.data
+    assert data["discarded_count"] == 500
+    assert len(data["gundi_ids"]) == activity_logger.MAX_LOGGED_GUNDI_IDS
+
+
+@pytest.mark.asyncio
 async def test_all_routes_off_is_deduped_per_provider(
     mocker, mock_dedup_cache_already_seen, connection_v2
 ):

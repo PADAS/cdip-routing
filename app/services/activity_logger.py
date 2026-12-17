@@ -120,6 +120,8 @@ async def log_missing_default_route(
         )
 
 
+# A big batch must not make the activity log payload unbounded
+MAX_LOGGED_GUNDI_IDS = 50
 ALL_ROUTES_OFF_ACTION_ID = "route_observation"
 ALL_ROUTES_OFF_TITLE = "Routing discarded data: the connection has no enabled routes"
 
@@ -150,7 +152,7 @@ async def log_all_routes_off(
                     "owner": provider.owner.name if provider.owner else None,
                     "observation_type": observation_type,
                     "discarded_count": len(gundi_ids),
-                    "gundi_ids": [str(g) for g in gundi_ids],
+                    "gundi_ids": [str(g) for g in gundi_ids[:MAX_LOGGED_GUNDI_IDS]],
                 },
             ),
         )

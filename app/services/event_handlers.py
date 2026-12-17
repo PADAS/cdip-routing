@@ -33,8 +33,13 @@ from gundi_core.events.transformers import (
 from opentelemetry.trace import SpanKind
 from app.core import settings, tracing
 from app.core.deduplication import is_destination_complete, set_destination_complete
-from app.core.errors import ReferenceDataError
-from app.core.gundi import get_connection, get_route, get_integration
+from app.core.errors import ReferenceDataError, RouteGoneError
+from app.core.gundi import (
+    get_connection,
+    get_route,
+    get_integration,
+    invalidate_connection,
+)
 from app.core.local_logging import ExtraKeys, mark_logged
 from app.core.utils import Broker
 from app.core.utils import get_provider_key
@@ -210,6 +215,10 @@ def _is_unroutable(connection):
     return not connection.default_route
 
 
+_ROUTE_GONE = object()
+MAX_CONCURRENT_ROUTE_LOADS = 8
+
+
 async def _resolve_deliveries(*, connection, data_provider_id, current_span):
     """The (route, destination) pairs a provider delivers to, and the error of a route
     that could not be loaded (or None).
@@ -233,9 +242,12 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
     the failed one owns, and the retry would skip it.
     """
     if not settings.ROUTING_PER_ROUTE_DELIVERY:
-        default_route = await get_route(
-            route_id=connection.default_route.id, data_provider_id=data_provider_id
-        )
+        try:
+            default_route = await get_route(
+                route_id=connection.default_route.id, data_provider_id=data_provider_id
+            )
+        except RouteGoneError:
+            default_route = None
         if not default_route:
             error = f"Default route '{connection.default_route.id}', for provider '{data_provider_id}' not found."
             current_span.set_attribute("error", error)
@@ -247,13 +259,34 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
         connection.routing_rules or [],
         key=lambda rule: str(rule.id).lower() != default_id,
     )
-    routes = await asyncio.gather(
-        *(get_route(route_id=rule.id, data_provider_id=data_provider_id) for rule in rules)
-    )
+    # A provider can have many routes, and a cache miss loads them all at once
+    limit = asyncio.Semaphore(MAX_CONCURRENT_ROUTE_LOADS)
+
+    async def load(rule):
+        async with limit:
+            try:
+                return await get_route(
+                    route_id=rule.id, data_provider_id=data_provider_id
+                )
+            except RouteGoneError:
+                return _ROUTE_GONE
+
+    routes = await asyncio.gather(*(load(rule) for rule in rules))
+    stale_connection = False
     deliveries = []
     delivered_by = {}
     load_error = None
     for rule, route in zip(rules, routes):
+        if route is _ROUTE_GONE:
+            # Deleted or superseded but still listed by a cached connection: it will
+            # never load, so retrying would only loop until the dead-letter queue.
+            logger.warning(
+                f"Route '{rule.id}' of provider '{data_provider_id}' no longer exists "
+                f"and is skipped.",
+                extra={ExtraKeys.InboundIntId: str(data_provider_id)},
+            )
+            stale_connection = True
+            continue
         if not route:
             error = f"Route '{rule.id}', for provider '{data_provider_id}' not found."
             current_span.set_attribute("error", error)
@@ -274,11 +307,34 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
                 extra={ExtraKeys.InboundIntId: str(data_provider_id)},
             )
             continue
+        if route.data_providers and str(data_provider_id) not in {
+            str(p.id) for p in route.data_providers
+        }:
+            logger.error(
+                f"Route '{route.id}' is in the routing rules of provider '{data_provider_id}' "
+                f"but does not list it as a provider.",
+                extra={
+                    ExtraKeys.AttentionNeeded: True,
+                    ExtraKeys.InboundIntId: str(data_provider_id),
+                },
+            )
         for destination in route.destinations:
             destination_id = str(destination.id)
+            if destination_id == str(data_provider_id):
+                # Only a return route (A->B seen from B) can send a provider's data back
+                # to itself
+                logger.error(
+                    f"Route '{route.id}' of provider '{data_provider_id}' would deliver "
+                    f"back to the provider itself. Skipped.",
+                    extra={
+                        ExtraKeys.AttentionNeeded: True,
+                        ExtraKeys.InboundIntId: str(data_provider_id),
+                    },
+                )
+                continue
             if destination_id in delivered_by:
                 if delivered_by[destination_id] != str(route.id):
-                    logger.debug(
+                    logger.info(
                         f"Provider '{data_provider_id}': route '{route.id}' also reaches destination "
                         f"'{destination_id}', delivered through route '{delivered_by[destination_id]}'. "
                         f"Route '{route.id}' is skipped for it.",
@@ -287,6 +343,8 @@ async def _resolve_deliveries(*, connection, data_provider_id, current_span):
                 continue
             delivered_by[destination_id] = str(route.id)
             deliveries.append((route, destination))
+    if stale_connection:
+        await invalidate_connection(connection_id=data_provider_id)
     return deliveries, load_error
 
 
@@ -310,7 +368,7 @@ async def _discard_unroutable(
     if connection.default_route:
         logger.warning(
             f"Connection '{owner_name} - {provider.name}'({provider_id}) has no enabled routes. "
-            f"{len(gundi_ids)} {observation_type} observation(s) discarded: {gundi_ids}.",
+            f"{len(gundi_ids)} {observation_type} observation(s) discarded.",
             extra={
                 ExtraKeys.InboundIntId: provider_id,
                 ExtraKeys.Provider: provider.name,

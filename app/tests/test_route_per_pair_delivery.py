@@ -8,6 +8,7 @@ import pytest
 
 from app.conftest import async_return
 from app.core.errors import ReferenceDataError
+from gundi_client_v2.errors import GundiAPIError
 from app.services.process_messages import process_observation_event
 from app.tests.test_process_observation_batches_v2 import (
     _batch_attributes,
@@ -936,3 +937,152 @@ async def test_with_per_route_delivery_off_a_connection_without_destinations_del
     await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
 
     assert delivery_spies == []
+
+
+@pytest.mark.asyncio
+async def test_a_route_the_portal_no_longer_has_is_skipped_and_the_connection_cache_dropped(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+):
+    """A 404 will not heal on retry, unlike a timeout: the other routes deliver, nothing
+    is raised and the cached connection that still lists the route is dropped."""
+    d1, d2, healthy, gone = _two_routes(route_v2)
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [gone, healthy],
+        destination_integration_v2,
+        default_route=healthy,
+    )
+    served = mock_gundi_client_v2.get_route_details.side_effect
+
+    def route_details(route_id):
+        if str(route_id) == str(gone.id):
+            raise GundiAPIError(status_code=404, detail="Not found.")
+        return served(route_id)
+
+    mock_gundi_client_v2.get_route_details.side_effect = route_details
+    mock_cache.delete.return_value = async_return(1)
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    await process_observation_event(raw_observation_v2, raw_observation_v2_attributes)
+
+    assert delivery_spies == [(str(d1.id), "default")]
+    mock_cache.delete.assert_called_once_with(f"connection_detail.{PROVIDER_ID}")
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_would_deliver_back_to_its_provider_is_skipped(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+    caplog,
+):
+    """The return route of a symmetric pair (provider B, destination A) must not send
+    A's data back to A if it ever reaches A's routing rules."""
+    d1 = route_v2.destinations[0]
+    provider_as_destination = d1.copy(update={"id": PROVIDER_ID, "name": "Provider"})
+    forward = _pair_route(route_v2, d1, mapping_default="forward")
+    back = _pair_route(route_v2, provider_as_destination, mapping_default="back")
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [forward, back],
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    with caplog.at_level(logging.ERROR):
+        await process_observation_event(
+            raw_observation_v2, raw_observation_v2_attributes
+        )
+
+    assert delivery_spies == [(str(d1.id), "forward")]
+    assert "back to the provider itself" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_does_not_list_the_provider_is_logged_as_an_error(
+    mocker,
+    mock_cache,
+    mock_gundi_client_v2,
+    connection_v2,
+    route_v2,
+    destination_integration_v2,
+    delivery_spies,
+    raw_observation_v2,
+    raw_observation_v2_attributes,
+    caplog,
+):
+    d1 = route_v2.destinations[0]
+    other = route_v2.data_providers[0].copy(update={"id": str(uuid.uuid4())})
+    foreign = _pair_route(route_v2, d1, mapping_default="foreign").copy(
+        update={"data_providers": [other]}
+    )
+    _serve(
+        mocker,
+        mock_cache,
+        mock_gundi_client_v2,
+        connection_v2,
+        [foreign],
+        destination_integration_v2,
+    )
+    raw_observation_v2["payload"]["data_provider_id"] = PROVIDER_ID
+
+    with caplog.at_level(logging.ERROR):
+        await process_observation_event(
+            raw_observation_v2, raw_observation_v2_attributes
+        )
+
+    assert "does not list it as a provider" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_route_loads_are_capped_and_a_cancellation_is_not_swallowed(mocker):
+    import asyncio
+
+    from app.core import gundi
+    from app.services import event_handlers
+
+    running = peak = 0
+
+    async def slow_get_route(*, route_id, data_provider_id=None):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+
+    mocker.patch("app.services.event_handlers.get_route", slow_get_route)
+    connection = mocker.MagicMock(
+        default_route=None,
+        routing_rules=[mocker.MagicMock(id=str(uuid.uuid4())) for _ in range(20)],
+    )
+    await event_handlers._resolve_deliveries(
+        connection=connection, data_provider_id=PROVIDER_ID, current_span=mocker.MagicMock()
+    )
+    assert peak == event_handlers.MAX_CONCURRENT_ROUTE_LOADS
+
+    mocker.patch(
+        "app.core.gundi._cache_db",
+        mocker.MagicMock(get=mocker.MagicMock(side_effect=asyncio.CancelledError)),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await gundi.get_route(route_id=str(uuid.uuid4()))
