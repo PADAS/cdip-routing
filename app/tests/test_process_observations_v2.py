@@ -6,6 +6,8 @@ from app.services.event_handlers import transform_and_route_observation
 from app.services.process_messages import event_schemas, process_observation_event
 from app.core.utils import get_provider_key
 
+pytestmark = pytest.mark.usefixtures("both_delivery_modes")
+
 
 @pytest.mark.asyncio
 async def test_process_observations_v2(

@@ -228,7 +228,12 @@ which are easy to break:
 `ROUTING_PER_ROUTE_DELIVERY` is the rollback switch of the route migration (GUNDI-5993). Deploy order: the portal
 (cdip#504) on every pod → this routing with the flag **off** → run the migration → validate → turn the flag
 **on**. To undo, turn the flag off first, then roll the migration back (`--rollback`), and only then roll code
-back: old routing fetches `connection.default_route`, which the migration supersedes.
+back. Code last is the conservative order, not a requirement: flag-off routing also fetches `connection.default_route`,
+and the portal keeps superseded routes readable by id.
+
+Turning the flag off after go-live is not neutral: every destination takes the default route's configuration and
+source filters again, so arrow settings edited since the flip stop applying, and a provider with no default route is
+discarded and acked as a configuration error.
 
 The flag is the `routing_per_route_delivery` terragrunt input (`terraform/modules`), false by default and left unset
 in `dev`, `stage` and `prod`; each environment sets it to `true` in its own `terragrunt.hcl` as the last rollout step.
@@ -238,8 +243,10 @@ Known limits of per-route delivery:
 - An update or attachment follows the route state at its own arrival. A route enabled after an event was sent
   delivers the later update to a destination that never got the event; one disabled in between leaves the
   destination's record stale.
-- Delivery marks expire after `EVENT_PROCESSING_STATUS_TTL` (one hour), shorter than the retry window: a
-  destination that keeps failing for longer gets the others' data published again.
+- Delivery marks expire after `EVENT_PROCESSING_STATUS_TTL` (one hour). Where messages are retried for longer
+  (dev and stage), a destination that keeps failing gets the others' data published again. In prod
+  `max_event_age_seconds` is 600, so the marks outlive the message: the failed route's destination loses it after
+  10 minutes.
 - Nothing identifies data Gundi itself delivered, so two routes A→B and B→A can loop. The loop guard is
   GUNDI-6006.
 - When a source filter drops an observation, the route whose rule did it appears in the log line only: the

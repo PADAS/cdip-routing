@@ -35,6 +35,14 @@ def per_route_delivery(mocker):
     mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", False)
 
 
+@pytest.fixture(params=[False, True], ids=["default-route", "per-route"])
+def both_delivery_modes(request, mocker):
+    """For suites whose routes are also the default route: both modes must give the same
+    result, so the flag-off path (what ships until the flip, and on rollback) stays covered."""
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", request.param)
+    return request.param
+
+
 @pytest.fixture
 def per_route_on(mocker):
     mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", True)

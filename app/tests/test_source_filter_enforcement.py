@@ -18,6 +18,8 @@ from app.core.pubsub import SYSTEM_EVENTS_PUBLISH_CHUNK as CHUNK
 from app.services.process_messages import process_observation_event
 from gundi_core.schemas import v2 as schemas_v2
 
+pytestmark = pytest.mark.usefixtures("both_delivery_modes")
+
 
 def _route_with_filter(route, destination_id, provider_id, *, mode, ids, enabled=True):
     return schemas_v2.Route.parse_obj(

@@ -16,6 +16,8 @@ from app.conftest import async_return, route_covering
 from app.core.errors import ReferenceDataError
 from app.services.process_messages import process_observation_event
 
+pytestmark = pytest.mark.usefixtures("both_delivery_modes")
+
 
 def _make_batch_event_dict(observations_count=3, data_provider_id=None):
     data_provider_id = data_provider_id or "f870e228-4a65-40f0-888c-41bdc1124c3c"
