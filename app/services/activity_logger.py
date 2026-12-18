@@ -120,6 +120,49 @@ async def log_missing_default_route(
         )
 
 
+# A big batch must not make the activity log payload unbounded
+MAX_LOGGED_GUNDI_IDS = 50
+ALL_ROUTES_OFF_ACTION_ID = "route_observation"
+ALL_ROUTES_OFF_TITLE = "Routing discarded data: the connection has no enabled routes"
+
+
+async def log_all_routes_off(
+    *, connection, observation_type: str, gundi_ids: List[str]
+) -> None:
+    """Publish a WARNING activity log for a provider whose routes are all off
+    (switched off, or left disabled by the route migration), deduped per provider.
+
+    Never raises. A Redis or PubSub problem must not affect the caller's path.
+    """
+    provider_id = str(connection.provider.id)
+    try:
+        provider = connection.provider
+        await _publish_once(
+            dedup_key=_dedup_key_for_signature(
+                ALL_ROUTES_OFF_ACTION_ID, provider_id, ALL_ROUTES_OFF_TITLE
+            ),
+            payload=CustomActivityLog(
+                integration_id=provider_id,
+                action_id=ALL_ROUTES_OFF_ACTION_ID,
+                title=ALL_ROUTES_OFF_TITLE,
+                level=LogLevel.WARNING,
+                data={
+                    "reason": "all_routes_off",
+                    "provider": provider.name,
+                    "owner": provider.owner.name if provider.owner else None,
+                    "observation_type": observation_type,
+                    "discarded_count": len(gundi_ids),
+                    "gundi_ids": [str(g) for g in gundi_ids[:MAX_LOGGED_GUNDI_IDS]],
+                },
+            ),
+        )
+    except Exception as e:
+        logger.warning(
+            f"activity_logger: suppressed error while logging all routes off "
+            f"for provider {provider_id}: {type(e).__name__}: {e}"
+        )
+
+
 TRANSFORM_ERROR_ACTION_ID = "transform_observation"
 
 

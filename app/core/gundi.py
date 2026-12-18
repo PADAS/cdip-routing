@@ -12,9 +12,10 @@ from app.core.utils import (
     get_redis_db,
     coalesce,
 )
-from app.core.errors import ReferenceDataError
+from app.core.errors import ReferenceDataError, RouteGoneError
 from gundi_client import PortalApi
 from gundi_client_v2 import GundiClient
+from gundi_client_v2.errors import GundiAPIError
 from app.services.activity_logger import log_portal_lookup_error
 
 
@@ -479,6 +480,8 @@ async def get_route(*, route_id, data_provider_id=None):
             try:
                 route = await portal_v2.get_route_details(route_id=route_id)
             except Exception as e:
+                if isinstance(e, GundiAPIError) and e.status_code == 404:
+                    raise RouteGoneError(f"Route '{route_id}' not found.") from e
                 logger.exception(
                     f"Error while getting route details from the portal: {e}",
                     extra={**extra_dict},
@@ -493,6 +496,8 @@ async def get_route(*, route_id, data_provider_id=None):
                 await write_to_cache_safe(
                     key=cache_key, ttl=_cache_ttl, instance=route, extra_dict=extra_dict
                 )
+    except RouteGoneError:
+        raise
     except redis_exceptions.ConnectionError as e:
         logger.exception(
             f"ConnectionError while reading route details from Cache: {e}",
@@ -502,8 +507,18 @@ async def get_route(*, route_id, data_provider_id=None):
         logger.exception(
             f"Internal Error while getting route details: {e}", extra={**extra_dict}
         )
-    finally:
-        return route
+    # Not `finally: return`, which would swallow a task cancellation
+    return route
+
+
+async def invalidate_connection(*, connection_id):
+    """Drop the cached connection so the next message reads its routes again."""
+    try:
+        await _cache_db.delete(f"connection_detail.{connection_id}")
+    except Exception as e:
+        logger.warning(
+            f"Could not invalidate the cached connection '{connection_id}': {e}"
+        )
 
 
 async def get_integration(*, integration_id):

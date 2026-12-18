@@ -118,3 +118,9 @@ variable "routing_filters_enabled" {
   type        = bool
   default     = false
 }
+
+variable "routing_per_route_delivery" {
+  description = "Deliver per route instead of through the default route (GUNDI-5993). Off by default; turn it on per environment after the route migration ran and validated."
+  type        = bool
+  default     = false
+}

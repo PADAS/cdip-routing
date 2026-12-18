@@ -112,6 +112,14 @@ resource "google_cloud_run_v2_service" "default" {
       }
 
       env {
+        # Per-route delivery of the routes-as-arrows model (GUNDI-5993). Turn it on
+        # per environment only after the route migration ran and validated; off keeps
+        # the default-route behavior.
+        name  = "ROUTING_PER_ROUTE_DELIVERY"
+        value = tostring(var.routing_per_route_delivery)
+      }
+
+      env {
         name  = "SMART_DEFAULT_TIMEOUT"
         value = var.smart_default_timeout
       }

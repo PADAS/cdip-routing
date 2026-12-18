@@ -67,6 +67,11 @@ INTEGRATION_EVENTS_PUBLISH_TIMEOUT_SECONDS = env.int(
 # deploy that carries the code changes nothing; flipping it is a config change
 # that reverts without a rollback.
 ROUTING_FILTERS_ENABLED = env.bool("ROUTING_FILTERS_ENABLED", False)
+# One delivery per route (GUNDI-5996). Off, routing resolves deliveries as before the
+# route graph: the connection's destinations, with the default route's configuration and
+# filters. It is the rollback switch of the route migration: turn it on once the migration
+# validates, and off before rolling the migration back.
+ROUTING_PER_ROUTE_DELIVERY = env.bool("ROUTING_PER_ROUTE_DELIVERY", False)
 ROUTING_EVENTS_TOPIC = env.str(
     "ROUTING_EVENTS_TOPIC", f"routing-events-{GCP_ENVIRONMENT}"
 )

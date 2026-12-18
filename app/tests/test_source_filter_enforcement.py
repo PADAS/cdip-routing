@@ -12,11 +12,13 @@ import uuid
 import httpx
 import pytest
 
-from app.conftest import async_return
+from app.conftest import async_return, route_covering
 from app.core import settings
 from app.core.pubsub import SYSTEM_EVENTS_PUBLISH_CHUNK as CHUNK
 from app.services.process_messages import process_observation_event
 from gundi_core.schemas import v2 as schemas_v2
+
+pytestmark = pytest.mark.usefixtures("both_delivery_modes")
 
 
 def _route_with_filter(route, destination_id, provider_id, *, mode, ids, enabled=True):
@@ -531,8 +533,11 @@ async def test_a_rule_drops_only_its_own_destination(
     provider_id = str(connection.provider.id)
     mock_gundi_client_v2.get_connection_details.return_value = async_return(connection)
     mock_gundi_client_v2.get_route_details.return_value = async_return(
-        _route_with_filter(
-            route_v2, filtered_id, provider_id, mode="blacklist", ids=["collar-001"]
+        route_covering(
+            _route_with_filter(
+                route_v2, filtered_id, provider_id, mode="blacklist", ids=["collar-001"]
+            ),
+            connection,
         )
     )
 
@@ -722,8 +727,11 @@ async def test_a_rule_on_one_destination_leaves_the_other_untouched(
         two_destination_connection
     )
     mock_gundi_client_v2.get_route_details.return_value = async_return(
-        _route_with_filter(
-            route_v2, destination_a, provider_id, mode="whitelist", ids=[]
+        route_covering(
+            _route_with_filter(
+                route_v2, destination_a, provider_id, mode="whitelist", ids=[]
+            ),
+            two_destination_connection,
         )
     )
 
@@ -866,11 +874,14 @@ async def test_a_retried_batch_destination_publishes_no_drop_records(
         "by_provider": {provider_id: ["device-1"]},
     }
     mock_gundi_client_v2.get_route_details.return_value = async_return(
-        schemas_v2.Route.parse_obj(
-            {
-                **json.loads(route_v2.json()),
-                "filters": {str(healthy.id): rule, broken_id: rule},
-            }
+        route_covering(
+            schemas_v2.Route.parse_obj(
+                {
+                    **json.loads(route_v2.json()),
+                    "filters": {str(healthy.id): rule, broken_id: rule},
+                }
+            ),
+            connection,
         )
     )
 

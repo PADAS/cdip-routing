@@ -22,6 +22,32 @@ def async_return(result):
     return f
 
 
+def route_covering(route, connection):
+    """`route` listing every destination of `connection`: a route served to a
+    provider that delivers to several destinations through one route."""
+    return route.copy(update={"destinations": connection.destinations})
+
+
+@pytest.fixture(autouse=True)
+def per_route_delivery(mocker):
+    """Tests run with the production default (off); per-route tests opt in with this
+    fixture's `True` via `mocker.patch` or the `per_route_on` fixture."""
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", False)
+
+
+@pytest.fixture(params=[False, True], ids=["default-route", "per-route"])
+def both_delivery_modes(request, mocker):
+    """For suites whose routes are also the default route: both modes must give the same
+    result, so the flag-off path (what ships until the flip, and on rollback) stays covered."""
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", request.param)
+    return request.param
+
+
+@pytest.fixture
+def per_route_on(mocker):
+    mocker.patch("app.core.settings.ROUTING_PER_ROUTE_DELIVERY", True)
+
+
 @pytest.fixture(autouse=True)
 def smart_client_pool(mocker):
     # The pool is process-wide; a fresh one per test keeps SMART clients
